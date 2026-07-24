@@ -293,4 +293,394 @@ const ICONS = {
   speed:  '<path d="M4 16a8 8 0 0 1 16 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M12 16 L16 10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="16" r="1.4" fill="currentColor"/>'
 };
 function paramIcon(name){
-  return `<svg class="param-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">${ICONS[name]||''}
+  return `<svg class="param-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">${ICONS[name]||''}</svg>`;
+}
+
+/* =========================================================================
+   CONFIG
+   ========================================================================= */
+
+function evalFromBands(v, bands){
+  if (v === null) return {status:'nodata', note:'Sin dato'};
+  if (!bands || bands.length === 0) return {status:'unset', note:'Umbral pendiente de confirmar'};
+  for (const b of bands){ if (v <= b.to) return {status:b.status, note:b.note}; }
+  return {status:bands[bands.length-1].status, note:bands[bands.length-1].note};
+}
+function bandsToChartBands(bands, domain){
+  if (!bands || bands.length === 0) return [];
+  const [dmin, dmax] = domain;
+  const chart = []; let from = dmin;
+  for (const b of bands){
+    const to = (b.to === Infinity) ? dmax : Math.min(Math.max(b.to, dmin), dmax);
+    chart.push({status:b.status, from, to}); from = to;
+  }
+  return chart;
+}
+function statusText(s){
+  return {ok:'NORMAL', warn:'⚠ ADVERTENCIA', crit:'⛔ CRÍTICO', nodata:'SIN DATO', unset:'SIN CLASIFICAR'}[s] || 'SIN DATO';
+}
+
+const PARAMS = {
+  amp_pellet4: { label:'Amperaje Pelleteadora 4', unit:'A', icon:'bolt', column:'Amperaje pelleteadora 4', decimals:0, domain:[0,220], bands:[] },
+  amp_pellet5: { label:'Amperaje Pelleteadora 5', unit:'A', icon:'bolt', column:'Amperaje pelleteadora 5', decimals:0, domain:[0,220], bands:[] },
+  amp_pellet6: { label:'Amperaje Pelleteadora 6', unit:'A', icon:'bolt', column:'Amperaje pelleteadora 6', decimals:0, domain:[0,220], bands:[] },
+  vel_alim4:   { label:'Velocidad Alimentador 4', unit:'%', icon:'speed', column:'Velocidad de Alimentador pelleteadora 4', decimals:0, domain:[0,60], bands:[] },
+  vel_alim5:   { label:'Velocidad Alimentador 5', unit:'%', icon:'speed', column:'Velocidad de Alimentador pelleteadora 5', decimals:0, domain:[0,60], bands:[] },
+  vel_alim6:   { label:'Velocidad Alimentador 6', unit:'%', icon:'speed', column:'Velocidad de Alimentador pelleteadora 6', decimals:0, domain:[0,60], bands:[] },
+  amp_redler:  { label:'Amperaje Redler Inclinado', unit:'A', icon:'bolt', column:'Amperaje de redler inclinado', decimals:1, domain:[0,20], bands:[] },
+  humedad_pellet: { label:'Humedad de Pellet', unit:'%', icon:'drop', column:'Humedad de pellet de soja', decimals:2, domain:[5,16], bands:[] },
+  temp_enfriador: { label:'Temperatura salida enfriador', unit:'°C', icon:'thermo', column:'Temperatura de salida de pellet de enfriador', decimals:1, domain:[5,30], bands:[] },
+};
+
+const SHEET_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSXy6_HqO9QxUB-BN6XPWMO6TA2FVpqWcTWfiKLKZof9e5a9i7A_T4TC71x3z3HD6QGIU7kNyutv4ZT/pub?output=csv";
+const REFRESH_MS = 5 * 60 * 1000;
+const HISTORY_POINTS = 30;
+const QUALITY_WINDOW = 50;
+const AUTH_KEY = 'glp_supervisor_auth';
+
+let rowsGlobal = [];
+
+/* =========================================================================
+   PARSEO — tolerante a columnas duplicadas
+   ========================================================================= */
+
+function parseNumber(raw){
+  if (raw === undefined || raw === null) return null;
+  let s = String(raw).trim();
+  if (s === '') return null;
+  const invalid = new Set(['..','...','.','nose','no se','n/a','na','-','--','?','sin dato','0','00','000']);
+  if (invalid.has(s.toLowerCase())) return null;
+  if (/^-?\d+,\d+$/.test(s)) s = s.replace(',', '.');
+  const n = parseFloat(s);
+  if (Number.isNaN(n)) return null;
+  return n;
+}
+function parseTimestamp(raw){
+  if (!raw) return null;
+  const parts = String(raw).trim().split(' ');
+  if (parts.length < 2) return null;
+  const dparts = parts[0].split('/').map(Number);
+  if (dparts.length < 3) return null;
+  const [d, m, y] = dparts;
+  const tparts = parts[1].split(':').map(Number);
+  const hh = tparts[0]||0, mm = tparts[1]||0, ss = tparts[2]||0;
+  if (!d || !m || !y) return null;
+  const dt = new Date(y, m-1, d, hh, mm, ss);
+  return isNaN(dt.getTime()) ? null : dt;
+}
+function normalizeHeader(h){ return String(h).trim().replace(/\s+/g, ' ').toLowerCase(); }
+
+function buildColumnMap(headerRow){
+  const map = {};
+  headerRow.forEach((h, idx) => {
+    const key = normalizeHeader(h);
+    if (!map[key]) map[key] = [];
+    map[key].push(idx);
+  });
+  const resolved = {}, missing = [];
+  for (const [id, cfg] of Object.entries(PARAMS)){
+    const indices = map[normalizeHeader(cfg.column)];
+    if (!indices || indices.length === 0){ missing.push(cfg.label); resolved[id] = []; }
+    else resolved[id] = indices;
+  }
+  const fixedIdx = {
+    ts:         (map[normalizeHeader('Marca temporal')] || [])[0],
+    operador:   (map[normalizeHeader('Operador')]       || [])[0],
+    supervisor: (map[normalizeHeader('Supervisor')]     || [])[0],
+    destino:    (map[normalizeHeader('Destino de pellet de soja')] || [])[0],
+    silo:       (map[normalizeHeader('Numero de silo destino')]    || [])[0],
+  };
+  return { resolved, missing, fixedIdx };
+}
+
+function buildRows(rawRows){
+  if (!rawRows || rawRows.length === 0) return { rows:[], totalSeen:0, tsFailed:0, missing:[] };
+  const header = rawRows[0];
+  const { resolved, missing, fixedIdx } = buildColumnMap(header);
+  let totalSeen = 0, tsFailed = 0;
+  const rows = [];
+  for (let r = 1; r < rawRows.length; r++){
+    const raw = rawRows[r];
+    if (!raw || raw.every(c => c === '' || c === undefined)) continue;
+    totalSeen++;
+    const ts = parseTimestamp(fixedIdx.ts !== undefined ? raw[fixedIdx.ts] : undefined);
+    if (!ts){ tsFailed++; continue; }
+    const row = {
+      ts,
+      operador:   fixedIdx.operador   !== undefined ? (raw[fixedIdx.operador]  || '') : '',
+      supervisor: fixedIdx.supervisor !== undefined ? (raw[fixedIdx.supervisor]|| '') : '',
+      destino:    fixedIdx.destino    !== undefined ? (raw[fixedIdx.destino]   || '') : '',
+      silo:       fixedIdx.silo       !== undefined ? (raw[fixedIdx.silo]      || '') : '',
+      values:{}
+    };
+    for (const [id, cfg] of Object.entries(PARAMS)){
+      const indices = resolved[id] || [];
+      let v = null;
+      for (const idx of indices){
+        const candidate = parseNumber(raw[idx]);
+        if (candidate !== null){ v = candidate; break; }
+      }
+      row.values[id] = v;
+    }
+    rows.push(row);
+  }
+  rows.sort((a,b)=>a.ts-b.ts);
+  return { rows, totalSeen, tsFailed, missing };
+}
+
+/* =========================================================================
+   RENDER — helpers
+   ========================================================================= */
+
+function fmtTime(d){
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getDate())}/${p(d.getMonth()+1)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function fmtValue(v, cfg){ return v === null ? '—' : v.toFixed(cfg.decimals); }
+function scaleY(v, min, max, h, pad=6){
+  const c = Math.max(min, Math.min(max, v));
+  const ratio = (c - min) / (max - min);
+  return h - pad - ratio * (h - 2*pad);
+}
+function drawTrendSVG(cfg, points, viewW=300, viewH=50){
+  const W = viewW, H = viewH;
+  const [min, max] = cfg.domain;
+  const bands = bandsToChartBands(cfg.bands, cfg.domain).map(b=>{
+    const y1 = scaleY(b.to, min, max, H);
+    const y2 = scaleY(b.from, min, max, H);
+    return `<rect x="0" y="${y1.toFixed(1)}" width="${W}" height="${Math.max(0,y2-y1).toFixed(1)}" class="band-${b.status}"></rect>`;
+  }).join('');
+  const valid = points.filter(p=>p.v !== null);
+  let line = '', dot = '';
+  if (valid.length > 1){
+    const n = valid.length;
+    const coords = valid.map((p,i)=>[ (i/(n-1))*W, scaleY(p.v, min, max, H) ]);
+    line = 'M ' + coords.map(c=>`${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' L ');
+    const last = coords[coords.length-1];
+    dot = `<circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.2" class="dot-last"></circle>`;
+  } else if (valid.length === 1){
+    const y = scaleY(valid[0].v, min, max, H);
+    dot = `<circle cx="${W/2}" cy="${y.toFixed(1)}" r="3.2" class="dot-last"></circle>`;
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="trend-svg" role="img" aria-label="Tendencia ${cfg.label}">${bands}${line?`<path d="${line}" class="trend-line"></path>`:''}${dot}</svg>`;
+}
+function drawTrendSVGWithAxis(cfg, points, viewW=1000, viewH=280){
+  const W = viewW, H = viewH, leftPad = 46;
+  const chartW = W - leftPad;
+  const [min, max] = cfg.domain;
+  const bands = bandsToChartBands(cfg.bands, cfg.domain).map(b=>{
+    const y1 = scaleY(b.to, min, max, H);
+    const y2 = scaleY(b.from, min, max, H);
+    return `<rect x="${leftPad}" y="${y1.toFixed(1)}" width="${chartW}" height="${Math.max(0,y2-y1).toFixed(1)}" class="band-${b.status}"></rect>`;
+  }).join('');
+  const valid = points.filter(p=>p.v !== null);
+  let line = '', lastDot = '', hoverDots = '';
+  if (valid.length > 0){
+    const n = valid.length;
+    const coords = valid.map((p,i)=>[
+      n > 1 ? leftPad + (i/(n-1))*chartW : leftPad + chartW/2,
+      scaleY(p.v, min, max, H)
+    ]);
+    if (n > 1) line = 'M ' + coords.map(c=>`${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' L ');
+    const last = coords[coords.length-1];
+    lastDot = `<circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="4" class="dot-last"></circle>`;
+    hoverDots = valid.map((p,i)=>{
+      const [x,y] = coords[i];
+      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="transparent" pointer-events="all" style="cursor:crosshair"><title>${fmtTime(p.ts)}: ${p.v.toFixed(cfg.decimals)} ${cfg.unit}</title></circle>`;
+    }).join('');
+  }
+  const ticks = [min, (min+max)/2, max];
+  const tickEls = ticks.map(t=>{
+    const y = scaleY(t, min, max, H);
+    return `<text x="${leftPad-8}" y="${(y+4).toFixed(1)}" text-anchor="end" font-family="'IBM Plex Mono', monospace" font-size="11" fill="var(--text-faint)">${t.toFixed(cfg.decimals)}</text>
+            <line x1="${leftPad}" y1="${y.toFixed(1)}" x2="${W}" y2="${y.toFixed(1)}" stroke="var(--line-soft)" stroke-width="1" stroke-dasharray="2 3"/>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="trend-full" role="img" aria-label="Histórico ${cfg.label}">${tickEls}${bands}${line?`<path d="${line}" class="trend-line"></path>`:''}${hoverDots}${lastDot}</svg>`;
+}
+
+/* =========================================================================
+   RENDER — cards, tabla, calidad
+   ========================================================================= */
+
+function renderCards(rows){
+  const grid = document.getElementById('cardsGrid');
+  const last = rows[rows.length-1];
+  grid.innerHTML = '';
+  for (const [id, cfg] of Object.entries(PARAMS)){
+    const currentVal = last ? last.values[id] : null;
+    const res = evalFromBands(currentVal, cfg.bands);
+    const pts = rows.slice(-HISTORY_POINTS).map(r=>({ts:r.ts, v:r.values[id]}));
+    const card = document.createElement('div');
+    card.className = `card status-${res.status}`;
+    card.title = res.note;
+    card.innerHTML = `
+      <div class="card-head">
+        <span class="card-label">${paramIcon(cfg.icon)}${cfg.label}</span>
+        <span class="pill pill-${res.status}">${statusText(res.status)}</span>
+      </div>
+      <div class="card-value">${fmtValue(currentVal, cfg)}<span class="unit">${cfg.unit}</span></div>
+      ${drawTrendSVG(cfg, pts)}
+      <div class="card-foot">
+        <span>${last ? fmtTime(last.ts) : '—'}</span>
+        <span>${last ? last.operador : ''}</span>
+      </div>`;
+    grid.appendChild(card);
+  }
+}
+
+function renderRecentTable(rows){
+  const tbody = document.getElementById('recentTbody');
+  const slice = rows.slice(-8).reverse();
+  tbody.innerHTML = slice.map(r=>`
+    <tr>
+      <td>${fmtTime(r.ts)}</td><td>${r.operador}</td><td>${r.destino}</td><td>${r.silo}</td>
+      <td>${fmtValue(r.values.humedad_pellet, PARAMS.humedad_pellet)}</td>
+      <td>${fmtValue(r.values.temp_enfriador, PARAMS.temp_enfriador)}</td>
+    </tr>`).join('');
+}
+
+function renderQuality(rows, parseStats){
+  const list = document.getElementById('qualityList');
+  const window = rows.slice(-QUALITY_WINDOW);
+  const items = [];
+  if (parseStats.missing && parseStats.missing.length){
+    items.push(`<li><span>⚠ Columna no encontrada: ${parseStats.missing.join(', ')}</span><span class="qty warn-count">revisar nombre</span></li>`);
+  }
+  for (const [id, cfg] of Object.entries(PARAMS)){
+    const missing = window.filter(r => r.values[id] === null).length;
+    if (missing > 0) items.push(`<li><span>${cfg.label}</span><span class="qty ${missing > window.length*0.15 ? 'warn-count':''}">${missing} sin dato</span></li>`);
+  }
+  if (parseStats.tsFailed > 0) items.push(`<li><span>Filas con fecha/hora ilegible (todo el histórico)</span><span class="qty warn-count">${parseStats.tsFailed}</span></li>`);
+  list.innerHTML = items.length ? items.join('') : '<li><span>Sin problemas detectados en la ventana analizada</span><span class="qty">✓</span></li>';
+}
+
+/* =========================================================================
+   RENDER — gráficos históricos
+   ========================================================================= */
+
+function populateHistSelect(){
+  const sel = document.getElementById('histParamSelect');
+  sel.innerHTML = Object.entries(PARAMS).map(([id,cfg]) => `<option value="${id}">${cfg.label}</option>`).join('');
+}
+function getHistFilteredRows(){
+  const rangeVal = document.getElementById('histRangeSelect').value;
+  if (rangeVal === 'all') return rowsGlobal;
+  const days = parseInt(rangeVal, 10);
+  const cutoff = new Date(Date.now() - days*24*3600*1000);
+  return rowsGlobal.filter(r => r.ts >= cutoff);
+}
+function renderHistChart(){
+  const id = document.getElementById('histParamSelect').value;
+  const cfg = PARAMS[id];
+  const container = document.getElementById('histChartContainer');
+  const axis = document.getElementById('histAxisLabels');
+  const filtered = getHistFilteredRows();
+  if (!filtered.length || !cfg){ container.innerHTML='<p class="modal-text">Sin datos en el período seleccionado.</p>'; axis.innerHTML=''; return; }
+  const pts = filtered.map(r=>({ts:r.ts, v:r.values[id]}));
+  container.innerHTML = drawTrendSVGWithAxis(cfg, pts, 1000, 280);
+  axis.innerHTML = `<span>${fmtTime(pts[0].ts)}</span><span>${pts.length} registros</span><span>${fmtTime(pts[pts.length-1].ts)}</span>`;
+}
+document.getElementById('histParamSelect').addEventListener('change', renderHistChart);
+document.getElementById('histRangeSelect').addEventListener('change', renderHistChart);
+
+/* =========================================================================
+   VISTA OPERARIO / SUPERVISOR + LOGIN
+   ========================================================================= */
+
+function isAuthed(){ return localStorage.getItem(AUTH_KEY) === '1'; }
+function setAuthed(v){ if (v) localStorage.setItem(AUTH_KEY,'1'); else localStorage.removeItem(AUTH_KEY); }
+function setView(view){
+  document.body.classList.toggle('view-operario', view === 'operario');
+  document.getElementById('viewToggle').textContent = view === 'operario' ? 'Vista supervisor' : 'Vista operario';
+}
+function showLoginModal(){
+  document.getElementById('loginOverlay').style.display = 'flex';
+  document.getElementById('loginError').textContent = '';
+  document.getElementById('loginUser').focus();
+}
+function hideLoginModal(){
+  document.getElementById('loginOverlay').style.display = 'none';
+  document.getElementById('loginForm').reset();
+}
+let currentView = isAuthed() ? 'supervisor' : 'operario';
+setView(currentView);
+document.getElementById('viewToggle').addEventListener('click', () => {
+  if (currentView === 'operario'){
+    if (isAuthed()){ currentView = 'supervisor'; setView(currentView); }
+    else { showLoginModal(); }
+  } else {
+    currentView = 'operario'; setView(currentView);
+  }
+});
+document.getElementById('loginCancel').addEventListener('click', hideLoginModal);
+document.getElementById('loginForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const u = document.getElementById('loginUser').value.trim().toLowerCase();
+  const p = document.getElementById('loginPass').value;
+  if (u === 'user' && p === 'user'){
+    setAuthed(true); hideLoginModal();
+    currentView = 'supervisor'; setView(currentView);
+  } else {
+    document.getElementById('loginError').textContent = 'Usuario o contraseña incorrectos.';
+  }
+});
+document.getElementById('logoutBtn').addEventListener('click', () => {
+  setAuthed(false); currentView = 'operario'; setView(currentView);
+});
+
+/* =========================================================================
+   PANTALLA COMPLETA
+   ========================================================================= */
+
+function updateFullscreenBtn(){
+  const btn = document.getElementById('fullscreenBtn');
+  btn.title = document.fullscreenElement ? 'Salir de pantalla completa' : 'Pantalla completa';
+}
+document.getElementById('fullscreenBtn').addEventListener('click', () => {
+  if (!document.fullscreenElement){ document.documentElement.requestFullscreen().catch(err => console.error(err)); }
+  else { document.exitFullscreen(); }
+});
+document.addEventListener('fullscreenchange', updateFullscreenBtn);
+updateFullscreenBtn();
+
+/* =========================================================================
+   CONEXIÓN Y CARGA
+   ========================================================================= */
+
+function setConn(state, msg){
+  const dot = document.getElementById('connDot');
+  const text = document.getElementById('connText');
+  dot.className = 'conn-dot conn-' + state;
+  text.textContent = state==='ok' ? 'en línea' : state==='loading' ? 'actualizando…' : `error de conexión${msg?': '+msg:''}`;
+}
+
+async function loadData(){
+  setConn('loading');
+  try{
+    const res = await fetch(SHEET_URL + '&_ts=' + Date.now(), {cache:'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = await res.text();
+    const parsed = Papa.parse(text, {skipEmptyLines:true});
+    const { rows, totalSeen, tsFailed, missing } = buildRows(parsed.data);
+    if (rows.length === 0) throw new Error('sin filas válidas');
+
+    rowsGlobal = rows;
+    renderCards(rows);
+    renderRecentTable(rows);
+    renderQuality(rows, {totalSeen, tsFailed, missing});
+    renderHistChart();
+    document.getElementById('lastLoadTime').textContent = fmtTime(rows[rows.length-1].ts);
+    setConn('ok');
+  } catch(err){
+    console.error(err);
+    setConn('error', err.message);
+  }
+}
+
+populateHistSelect();
+document.getElementById('refreshBtn').addEventListener('click', loadData);
+loadData();
+setInterval(loadData, REFRESH_MS);
+</script>
+</body>
+</html>
