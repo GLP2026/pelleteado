@@ -341,7 +341,7 @@ const AUTH_KEY = 'glp_supervisor_auth';
 let rowsGlobal = [];
 
 /* =========================================================================
-   PARSEO — tolerante a columnas duplicadas
+   PARSEO — tolerante a columnas duplicadas y a fila de encabezado corrida
    ========================================================================= */
 
 function parseNumber(raw){
@@ -393,13 +393,23 @@ function buildColumnMap(headerRow){
   return { resolved, missing, fixedIdx };
 }
 
+function findHeaderRowIndex(rawRows){
+  const target = normalizeHeader('Marca temporal');
+  for (let i = 0; i < Math.min(5, rawRows.length); i++){
+    const row = rawRows[i] || [];
+    if (row.some(cell => normalizeHeader(cell) === target)) return i;
+  }
+  return 0;
+}
+
 function buildRows(rawRows){
   if (!rawRows || rawRows.length === 0) return { rows:[], totalSeen:0, tsFailed:0, missing:[] };
-  const header = rawRows[0];
+  const headerIdx = findHeaderRowIndex(rawRows);
+  const header = rawRows[headerIdx];
   const { resolved, missing, fixedIdx } = buildColumnMap(header);
   let totalSeen = 0, tsFailed = 0;
   const rows = [];
-  for (let r = 1; r < rawRows.length; r++){
+  for (let r = headerIdx + 1; r < rawRows.length; r++){
     const raw = rawRows[r];
     if (!raw || raw.every(c => c === '' || c === undefined)) continue;
     totalSeen++;
@@ -550,7 +560,7 @@ function renderQuality(rows, parseStats){
     const missing = window.filter(r => r.values[id] === null).length;
     if (missing > 0) items.push(`<li><span>${cfg.label}</span><span class="qty ${missing > window.length*0.15 ? 'warn-count':''}">${missing} sin dato</span></li>`);
   }
-  if (parseStats.tsFailed > 0) items.push(`<li><span>Filas con fecha/hora ilegible (todo el histórico)</span><span class="qty warn-count">${parseStats.tsFailed}</span></li>`);
+  if (parseStats.tsFailed > 0) items.push(`<li><span>Filas con fecha/hora ilegible</span><span class="qty warn-count">${parseStats.tsFailed}</span></li>`);
   list.innerHTML = items.length ? items.join('') : '<li><span>Sin problemas detectados en la ventana analizada</span><span class="qty">✓</span></li>';
 }
 
